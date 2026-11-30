@@ -1,7 +1,18 @@
 import { createClient } from '@supabase/supabase-js';
 import type { AuthSession, PortalData } from '../types/racing';
 
-const VITE_SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || 'https://jquqmsikvsdymsoglmed.supabase.co').trim();
+function normalizeUrl(raw: string | undefined, fallback: string): string {
+  const val = (raw || '').trim();
+  if (!val) return fallback;
+  const match = val.match(/supabase\.com\/dashboard\/project\/([a-z0-9]+)/i);
+  if (match) return `https://${match[1]}.supabase.co`;
+  return val.replace(/\/+$/, '');
+}
+
+const VITE_SUPABASE_URL = normalizeUrl(
+  import.meta.env.VITE_SUPABASE_URL,
+  'https://jquqmsikvsdymsoglmed.supabase.co'
+);
 const VITE_SUPABASE_ANON_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
 const STATIC_SESSION_KEY = 'rt21_static_session';
@@ -11,7 +22,10 @@ export function getClientSupabase() {
   return createClient(VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY);
 }
 
-export async function safeFetchJson<T>(url: string, init?: RequestInit): Promise<{ ok: boolean; status: number; data: T | null }> {
+export async function safeFetchJson<T>(
+  url: string,
+  init?: RequestInit
+): Promise<{ ok: boolean; status: number; data: T | null }> {
   try {
     const resp = await fetch(url, init);
     const contentType = resp.headers.get('content-type') || '';
@@ -47,7 +61,9 @@ export function saveStoredStaticSession(session: AuthSession | null) {
   }
 }
 
-export async function fetchPortalOverviewDirectSupabase(): Promise<PortalData> {
+export async function fetchPortalOverviewDirectSupabase(
+  currentSteamId?: string
+): Promise<PortalData> {
   const sb = getClientSupabase();
   if (!sb) {
     return {
@@ -56,12 +72,13 @@ export async function fetchPortalOverviewDirectSupabase(): Promise<PortalData> {
       races: [],
       results: [],
       media: [],
+      messages: [],
       supabaseConnected: false,
       supabaseError: null,
     };
   }
 
-  const [driversRes, carsRes, racesRes, resultsRes, mediaRes] = await Promise.all([
+  const [driversRes, carsRes, racesRes, resultsRes, mediaRes, messagesRes] = await Promise.all([
     sb.from('drivers').select('*, favorite_car:cars(*)').order('car_number', { ascending: true, nullsFirst: false }),
     sb.from('cars').select('*').order('manufacturer', { ascending: true }),
     sb.from('races').select('*').order('race_date', { ascending: false }),
@@ -73,10 +90,23 @@ export async function fetchPortalOverviewDirectSupabase(): Promise<PortalData> {
       .from('race_media')
       .select('*, race:races(id,title,track_name,race_date)')
       .order('created_at', { ascending: false }),
+    sb
+      .from('driver_messages')
+      .select('*, sender:drivers!driver_messages_sender_steam_id_fkey(steam_id,steam_name,avatar_url,car_number)')
+      .order('created_at', { ascending: true })
+      .limit(200),
   ]);
 
   const firstError =
     driversRes.error || carsRes.error || racesRes.error || resultsRes.error || mediaRes.error;
+
+  const rawMessages = messagesRes.error ? [] : messagesRes.data ?? [];
+  const visibleMessages = rawMessages.filter(
+    (m) =>
+      !m.recipient_steam_id ||
+      (currentSteamId &&
+        (m.sender_steam_id === currentSteamId || m.recipient_steam_id === currentSteamId))
+  );
 
   return {
     drivers: driversRes.data ?? [],
@@ -84,6 +114,7 @@ export async function fetchPortalOverviewDirectSupabase(): Promise<PortalData> {
     races: racesRes.data ?? [],
     results: resultsRes.data ?? [],
     media: mediaRes.data ?? [],
+    messages: visibleMessages,
     supabaseConnected: !firstError,
     supabaseError: firstError ? firstError.message : null,
   };

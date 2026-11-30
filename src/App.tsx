@@ -1,13 +1,15 @@
-import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { FounderConsole } from './components/FounderConsole';
 import { MediaView } from './components/MediaView';
+import { MessagesView } from './components/MessagesView';
 import { PortalHeader, type PortalTab } from './components/PortalHeader';
 import { RacingView } from './components/RacingView';
 import { StandingsView } from './components/StandingsView';
 import { SteamAuthGate } from './components/SteamAuthGate';
 import { TeamView } from './components/TeamView';
-import type { AuthSession, ConfigStatus, PortalData } from './types/racing';
+import { ToastContainer } from './components/ToastContainer';
+import type { AuthSession, ConfigStatus, DriverMessage, PortalData, ToastItem } from './types/racing';
 import {
   fetchPortalOverviewDirectSupabase,
   getStoredStaticSession,
@@ -21,6 +23,7 @@ const EMPTY_PORTAL_DATA: PortalData = {
   races: [],
   results: [],
   media: [],
+  messages: [],
   supabaseConnected: false,
   supabaseError: null,
 };
@@ -72,29 +75,50 @@ function PortalApp() {
   const [portalData, setPortalData] = useState<PortalData>(EMPTY_PORTAL_DATA);
   const [loadingData, setLoadingData] = useState(false);
   const [activeTab, setActiveTab] = useState<PortalTab>('team');
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const activeTabRef = useRef<PortalTab>(activeTab);
+  activeTabRef.current = activeTab;
 
-  const refreshAuthAndData = useCallback(async () => {
-    setLoadingData(true);
-    try {
-      const [meRes, dataRes] = await Promise.all([
-        safeFetchJson<{ session: AuthSession | null }>('/api/auth/me'),
-        safeFetchJson<PortalData>('/api/portal/overview'),
-      ]);
-
-      if (meRes.ok && meRes.data?.session) {
-        setSession(meRes.data.session);
-      }
-
-      if (dataRes.ok && dataRes.data) {
-        setPortalData(dataRes.data);
-      } else if (dataRes.status === 404 || dataRes.status === 0) {
-        const direct = await fetchPortalOverviewDirectSupabase();
-        setPortalData(direct);
-      }
-    } finally {
-      setLoadingData(false);
-    }
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  const addToast = useCallback(
+    (title: string, description?: string, variant: ToastItem['variant'] = 'info') => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [{ id, title, description, variant }, ...prev].slice(0, 4));
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4500);
+    },
+    []
+  );
+
+  const refreshAuthAndData = useCallback(
+    async (steamIdOverride?: string) => {
+      setLoadingData(true);
+      try {
+        const [meRes, dataRes] = await Promise.all([
+          safeFetchJson<{ session: AuthSession | null }>('/api/auth/me'),
+          safeFetchJson<PortalData>('/api/portal/overview'),
+        ]);
+
+        if (meRes.ok && meRes.data?.session) {
+          setSession(meRes.data.session);
+        }
+
+        if (dataRes.ok && dataRes.data) {
+          setPortalData(dataRes.data);
+        } else if (dataRes.status === 404 || dataRes.status === 0) {
+          const direct = await fetchPortalOverviewDirectSupabase(steamIdOverride);
+          setPortalData(direct);
+        }
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -116,11 +140,10 @@ function PortalApp() {
             setPortalData(dataRes.data);
           }
         } else if (meRes.status === 404 || meRes.status === 0) {
-          // Static hosting mode (e.g., GitHub Pages)
           const staticSession = getStoredStaticSession();
           if (staticSession && mounted) {
             setSession(staticSession);
-            const direct = await fetchPortalOverviewDirectSupabase();
+            const direct = await fetchPortalOverviewDirectSupabase(staticSession.steam_id);
             if (mounted) setPortalData(direct);
           }
         }
@@ -134,13 +157,123 @@ function PortalApp() {
     };
   }, []);
 
+  // Subscribe to Server-Sent Events when backend is available
+  useEffect(() => {
+    if (!session || session.auth_method === undefined) return;
+    let source: EventSource | null = null;
+    try {
+      source = new EventSource('/api/events');
+
+      source.addEventListener('race:created', (e) => {
+        try {
+          const payload = JSON.parse((e as MessageEvent).data) as {
+            title?: string;
+            track_name?: string;
+          };
+          addToast(
+            'Nouvelle course ajoutée',
+            payload.title ? `${payload.title} · ${payload.track_name || ''}` : undefined,
+            'info'
+          );
+          void refreshAuthAndData(session.steam_id);
+        } catch {
+          // Ignore malformed event
+        }
+      });
+
+      source.addEventListener('profile:updated', (e) => {
+        try {
+          const payload = JSON.parse((e as MessageEvent).data) as {
+            steam_id?: string;
+            steam_name?: string;
+          };
+          if (payload.steam_id && payload.steam_id !== session.steam_id) {
+            addToast(
+              'Profil pilote mis à jour',
+              payload.steam_name ? `${payload.steam_name} a actualisé son profil.` : undefined,
+              'info'
+            );
+            void refreshAuthAndData(session.steam_id);
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      });
+
+      source.addEventListener('message:created', (e) => {
+        try {
+          const msg = JSON.parse((e as MessageEvent).data) as DriverMessage;
+          setPortalData((prev) => {
+            if (prev.messages.some((m) => m.id === msg.id)) return prev;
+            return { ...prev, messages: [...prev.messages, msg] };
+          });
+          if (msg.sender_steam_id !== session.steam_id && activeTabRef.current !== 'messages') {
+            const senderName = msg.sender?.steam_name || `Pilote ${msg.sender_steam_id.slice(-4)}`;
+            addToast(
+              msg.recipient_steam_id ? `Message privé de ${senderName}` : `Paddock · ${senderName}`,
+              msg.content,
+              'info'
+            );
+          }
+        } catch {
+          // Ignore malformed event
+        }
+      });
+
+      source.onerror = () => {
+        // Close cleanly if backend SSE is unavailable (e.g., static GitHub Pages)
+        if (source && source.readyState === EventSource.CLOSED) {
+          source.close();
+        }
+      };
+    } catch {
+      // Ignore if EventSource unavailable
+    }
+
+    return () => {
+      source?.close();
+    };
+  }, [session, addToast, refreshAuthAndData]);
+
+  const handleSendMessage = useCallback(
+    async (recipientSteamId: string | null, content: string): Promise<boolean> => {
+      if (!session) return false;
+      const res = await safeFetchJson<{ message?: DriverMessage; error?: string }>('/api/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          recipient_steam_id: recipientSteamId,
+          content,
+        }),
+      });
+
+      if (res.ok && res.data?.message) {
+        const created = res.data.message;
+        setPortalData((prev) => {
+          if (prev.messages.some((m) => m.id === created.id)) return prev;
+          return { ...prev, messages: [...prev.messages, created] };
+        });
+        return true;
+      }
+
+      addToast(
+        'Envoi impossible',
+        res.data?.error || 'Le serveur de messagerie est indisponible en mode statique.',
+        'warning'
+      );
+      return false;
+    },
+    [session, addToast]
+  );
+
   const handleAuthenticated = useCallback(
     async (newSession: AuthSession) => {
       setSession(newSession);
       setActiveTab('team');
-      await refreshAuthAndData();
+      addToast('Connexion Steam réussie', `Bienvenue ${newSession.steam_name}`, 'success');
+      await refreshAuthAndData(newSession.steam_id);
     },
-    [refreshAuthAndData]
+    [addToast, refreshAuthAndData]
   );
 
   const handleLogout = useCallback(async () => {
@@ -167,91 +300,104 @@ function PortalApp() {
     );
   }
 
-  if (!session) {
-    return (
-      <SteamAuthGate configStatus={configStatus} onAuthenticated={handleAuthenticated} />
-    );
-  }
-
   return (
-    <div className="min-h-screen bg-[#07070A] text-[#F8FAFC] flex flex-col">
-      <PortalHeader
-        session={session}
-        activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        onLogout={handleLogout}
-      />
+    <>
+      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
 
-      <main className="mx-auto w-full max-w-[1400px] flex-1 px-6 py-10">
-        {portalData.supabaseError && (
-          <div className="mb-8 rounded-lg border border-[#FF6A00]/40 bg-[#FF6A00]/10 px-4 py-3 text-xs text-orange-200">
-            Erreur Supabase : {portalData.supabaseError}
-          </div>
-        )}
+      {!session ? (
+        <SteamAuthGate configStatus={configStatus} onAuthenticated={handleAuthenticated} />
+      ) : (
+        <div className="min-h-screen bg-[#07070A] text-[#F8FAFC] flex flex-col">
+          <PortalHeader
+            session={session}
+            activeTab={activeTab}
+            onSelectTab={setActiveTab}
+            onLogout={handleLogout}
+          />
 
-        {loadingData && portalData.drivers.length === 0 && portalData.races.length === 0 ? (
-          <div className="space-y-4">
-            <div className="h-10 w-64 animate-pulse rounded bg-[#14161D]" />
-            <div className="h-56 w-full animate-pulse rounded-lg bg-[#0E0F13]" />
-          </div>
-        ) : (
-          <motion.div
-            key={activeTab}
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-          >
-            {activeTab === 'team' && (
-              <TeamView
-                session={session}
-                drivers={portalData.drivers}
-                cars={portalData.cars}
-                supabaseConnected={portalData.supabaseConnected}
-                onProfileSaved={refreshAuthAndData}
-              />
+          <main className="mx-auto w-full max-w-[1400px] flex-1 px-6 py-10">
+            {portalData.supabaseError && (
+              <div className="mb-8 rounded-lg border border-[#FF6A00]/40 bg-[#FF6A00]/10 px-4 py-3 text-xs text-orange-200">
+                Erreur Supabase : {portalData.supabaseError}
+              </div>
             )}
 
-            {activeTab === 'racing' && (
-              <RacingView races={portalData.races} results={portalData.results} />
-            )}
+            {loadingData && portalData.drivers.length === 0 && portalData.races.length === 0 ? (
+              <div className="space-y-4">
+                <div className="h-10 w-64 animate-pulse rounded bg-[#14161D]" />
+                <div className="h-56 w-full animate-pulse rounded-lg bg-[#0E0F13]" />
+              </div>
+            ) : (
+              <motion.div
+                key={activeTab}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              >
+                {activeTab === 'team' && (
+                  <TeamView
+                    session={session}
+                    drivers={portalData.drivers}
+                    cars={portalData.cars}
+                    supabaseConnected={portalData.supabaseConnected}
+                    onProfileSaved={() => refreshAuthAndData(session.steam_id)}
+                    onNotify={addToast}
+                  />
+                )}
 
-            {activeTab === 'standings' && (
-              <StandingsView
-                drivers={portalData.drivers}
-                cars={portalData.cars}
-                races={portalData.races}
-                results={portalData.results}
-              />
-            )}
+                {activeTab === 'racing' && (
+                  <RacingView races={portalData.races} results={portalData.results} />
+                )}
 
-            {activeTab === 'media' && (
-              <MediaView media={portalData.media} races={portalData.races} />
-            )}
+                {activeTab === 'standings' && (
+                  <StandingsView
+                    drivers={portalData.drivers}
+                    cars={portalData.cars}
+                    races={portalData.races}
+                    results={portalData.results}
+                  />
+                )}
 
-            {activeTab === 'founder' && session.role === 'founder' && (
-              <FounderConsole
-                races={portalData.races}
-                configStatus={configStatus}
-                supabaseConnected={portalData.supabaseConnected}
-                onDataCreated={refreshAuthAndData}
-              />
-            )}
-          </motion.div>
-        )}
-      </main>
+                {activeTab === 'media' && (
+                  <MediaView media={portalData.media} races={portalData.races} />
+                )}
 
-      <footer className="border-t border-white/10 py-5">
-        <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-4 px-6 text-xs text-slate-500">
-          <span>Twenty-One Racing Team — Portail Pilote</span>
-          <span>
-            Base Supabase :{' '}
-            <span className="font-mono text-slate-400">
-              {configStatus?.supabaseUrl || 'https://jquqmsikvsdymsoglmed.supabase.co'}
-            </span>
-          </span>
+                {activeTab === 'messages' && (
+                  <MessagesView
+                    session={session}
+                    drivers={portalData.drivers}
+                    messages={portalData.messages}
+                    onSendMessage={handleSendMessage}
+                  />
+                )}
+
+                {activeTab === 'founder' && session.role === 'founder' && (
+                  <FounderConsole
+                    races={portalData.races}
+                    configStatus={configStatus}
+                    supabaseConnected={portalData.supabaseConnected}
+                    onDataCreated={() => refreshAuthAndData(session.steam_id)}
+                    onNotify={addToast}
+                  />
+                )}
+              </motion.div>
+            )}
+          </main>
+
+          <footer className="border-t border-white/10 py-5">
+            <div className="mx-auto flex max-w-[1400px] flex-wrap items-center justify-between gap-4 px-6 text-xs text-slate-500">
+              <span>Twenty-One Racing Team — Portail Pilote</span>
+              <span>
+                Base Supabase :{' '}
+                <span className="font-mono text-slate-400">
+                  {configStatus?.supabaseUrl || 'https://jquqmsikvsdymsoglmed.supabase.co'}
+                </span>
+              </span>
+            </div>
+          </footer>
         </div>
-      </footer>
-    </div>
+      )}
+    </>
   );
 }
 

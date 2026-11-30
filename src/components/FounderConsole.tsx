@@ -7,6 +7,7 @@ interface FounderConsoleProps {
   configStatus: ConfigStatus | null;
   supabaseConnected: boolean;
   onDataCreated: () => Promise<void>;
+  onNotify?: (title: string, description?: string, variant?: 'success' | 'info' | 'warning') => void;
 }
 
 export function FounderConsole({
@@ -14,6 +15,7 @@ export function FounderConsole({
   configStatus,
   supabaseConnected,
   onDataCreated,
+  onNotify,
 }: FounderConsoleProps) {
   // Race form
   const [raceTitle, setRaceTitle] = useState('');
@@ -61,13 +63,17 @@ export function FounderConsole({
       });
       const json = (await resp.json()) as { error?: string };
       if (!resp.ok) {
+        const msg = json.error || 'Impossible de créer la course.';
         setRaceFeedback({
           type: 'err',
-          text: json.error || 'Impossible de créer la course.',
+          text: msg,
         });
+        onNotify?.('Création de course refusée', msg, 'warning');
         return;
       }
-      setRaceFeedback({ type: 'ok', text: 'Course du vendredi ajoutée avec succès.' });
+      const createdTitle = raceTitle;
+      setRaceFeedback({ type: 'ok', text: 'Course ajoutée avec succès.' });
+      onNotify?.('Nouvelle course ajoutée', `${createdTitle} (${trackName})`, 'success');
       setRaceTitle('');
       setTrackName('');
       setRaceDate('');
@@ -114,13 +120,17 @@ export function FounderConsole({
       });
       const json = (await resp.json()) as { error?: string };
       if (!resp.ok) {
+        const msg = json.error || 'Impossible de publier le média.';
         setMediaFeedback({
           type: 'err',
-          text: json.error || 'Impossible de publier le média.',
+          text: msg,
         });
+        onNotify?.('Publication impossible', msg, 'warning');
         return;
       }
+      const createdMediaTitle = mediaTitle;
       setMediaFeedback({ type: 'ok', text: 'Photo publiée dans la galerie des courses.' });
+      onNotify?.('Photo publiée', createdMediaTitle, 'success');
       setMediaTitle('');
       setMediaCaption('');
       setMediaUrl('');

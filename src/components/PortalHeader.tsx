@@ -1,7 +1,7 @@
 import { LogOut, ShieldCheck } from 'lucide-react';
 import type { AuthSession } from '../types/racing';
 
-export type PortalTab = 'team' | 'racing' | 'standings' | 'media' | 'founder';
+export type PortalTab = 'team' | 'racing' | 'standings' | 'media' | 'messages' | 'founder';
 
 interface PortalHeaderProps {
   session: AuthSession;
@@ -16,6 +16,7 @@ export function PortalHeader({ session, activeTab, onSelectTab, onLogout }: Port
     { id: 'racing', label: 'Courses' },
     { id: 'standings', label: 'Classements' },
     { id: 'media', label: 'Médias' },
+    { id: 'messages', label: 'Messagerie' },
     ...(session.role === 'founder' ? [{ id: 'founder' as const, label: 'Fondateur', founderOnly: true }] : []),
   ];
 

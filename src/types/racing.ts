@@ -70,6 +70,27 @@ export interface RaceMedia {
   race?: Pick<Race, 'id' | 'title' | 'track_name' | 'race_date'> | null;
 }
 
+export interface DriverMessage {
+  id: string;
+  sender_steam_id: string;
+  recipient_steam_id?: string | null;
+  content: string;
+  created_at: string;
+  sender?: {
+    steam_id: string;
+    steam_name: string;
+    avatar_url?: string | null;
+    car_number?: number | null;
+  } | null;
+}
+
+export interface ToastItem {
+  id: string;
+  title: string;
+  description?: string;
+  variant: 'success' | 'info' | 'warning';
+}
+
 export interface ConfigStatus {
   supabaseUrl: string;
   supabaseConfigured: boolean;
@@ -93,6 +114,7 @@ export interface PortalData {
   races: Race[];
   results: RaceResult[];
   media: RaceMedia[];
+  messages: DriverMessage[];
   supabaseConnected: boolean;
   supabaseError?: string | null;
 }

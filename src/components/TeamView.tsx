@@ -8,6 +8,7 @@ interface TeamViewProps {
   cars: Car[];
   supabaseConnected: boolean;
   onProfileSaved: () => Promise<void>;
+  onNotify?: (title: string, description?: string, variant?: 'success' | 'info' | 'warning') => void;
 }
 
 export function TeamView({
@@ -16,6 +17,7 @@ export function TeamView({
   cars,
   supabaseConnected,
   onProfileSaved,
+  onNotify,
 }: TeamViewProps) {
   const existingDriver =
     drivers.find((d) => d.steam_id === session.steam_id) || session.driver || null;
@@ -90,15 +92,22 @@ export function TeamView({
       });
       const json = (await resp.json()) as { error?: string };
       if (!resp.ok) {
+        const msg = json.error || 'Impossible de mettre à jour votre profil.';
         setSaveFeedback({
           type: 'err',
-          text: json.error || 'Impossible de mettre à jour votre profil.',
+          text: msg,
         });
+        onNotify?.('Mise à jour impossible', msg, 'warning');
         return;
       }
       setAvatarBase64('');
       setAvatarFileName('');
       setSaveFeedback({ type: 'ok', text: 'Profil pilote enregistré dans Supabase.' });
+      onNotify?.(
+        'Changement de profil validé',
+        `Profil de ${steamName.trim() || session.steam_name} enregistré.`,
+        'success'
+      );
       await onProfileSaved();
     } catch {
       setSaveFeedback({ type: 'err', text: 'Erreur réseau lors de la sauvegarde.' });

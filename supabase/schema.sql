@@ -78,11 +78,21 @@ create table if not exists public.race_media (
   created_at timestamptz not null default now()
 );
 
+-- 6. Messagerie entre pilotes (canal équipe + messages privés)
+create table if not exists public.driver_messages (
+  id uuid primary key default gen_random_uuid(),
+  sender_steam_id text not null references public.drivers(steam_id) on delete cascade,
+  recipient_steam_id text references public.drivers(steam_id) on delete cascade,
+  content text not null,
+  created_at timestamptz not null default now()
+);
+
 -- Index pour performances
 create index if not exists idx_drivers_steam_id on public.drivers(steam_id);
 create index if not exists idx_races_date on public.races(race_date desc);
 create index if not exists idx_race_results_race on public.race_results(race_id, position asc);
 create index if not exists idx_race_media_race on public.race_media(race_id, created_at desc);
+create index if not exists idx_driver_messages_created on public.driver_messages(created_at asc);
 
 -- Row Level Security
 alter table public.cars enable row level security;
@@ -90,12 +100,14 @@ alter table public.drivers enable row level security;
 alter table public.races enable row level security;
 alter table public.race_results enable row level security;
 alter table public.race_media enable row level security;
+alter table public.driver_messages enable row level security;
 
 create policy "Read cars" on public.cars for select using (true);
 create policy "Read drivers" on public.drivers for select using (true);
 create policy "Read races" on public.races for select using (true);
 create policy "Read race_results" on public.race_results for select using (true);
 create policy "Read race_media" on public.race_media for select using (true);
+create policy "Read driver_messages" on public.driver_messages for select using (true);
 
 -- Bucket Storage pour les photos des courses et avatars pilotes
 insert into storage.buckets (id, name, public)

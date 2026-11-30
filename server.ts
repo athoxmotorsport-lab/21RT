@@ -186,6 +186,44 @@ function requireAuth(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+interface SseClient {
+  id: string;
+  steamId: string;
+  res: Response;
+}
+
+const sseClients = new Set<SseClient>();
+const fallbackMessagesStore: Array<{
+  id: string;
+  sender_steam_id: string;
+  recipient_steam_id: string | null;
+  content: string;
+  created_at: string;
+  sender: {
+    steam_id: string;
+    steam_name: string;
+    avatar_url?: string | null;
+  };
+}> = [];
+
+function broadcastEvent(
+  eventType: string,
+  payload: Record<string, unknown>,
+  targetSteamId?: string | null
+) {
+  const data = `event: ${eventType}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const client of sseClients) {
+    if (targetSteamId && client.steamId !== targetSteamId && payload.sender_steam_id !== client.steamId) {
+      continue;
+    }
+    try {
+      client.res.write(data);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
@@ -372,16 +410,55 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Real-time SSE stream for toast notifications and live messaging
+  app.get('/api/events', requireAuth, (req, res) => {
+    const session = (req as Request & { session?: SessionPayload }).session!;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const client: SseClient = {
+      id: crypto.randomUUID(),
+      steamId: session.steam_id,
+      res,
+    };
+    sseClients.add(client);
+    res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        sseClients.delete(client);
+      }
+    }, 25000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(client);
+    });
+  });
+
   // Portal overview data from Supabase
-  app.get('/api/portal/overview', requireAuth, async (_req, res) => {
+  app.get('/api/portal/overview', requireAuth, async (req, res) => {
+    const session = (req as Request & { session?: SessionPayload }).session!;
     const sb = getSupabaseAdmin();
     if (!sb) {
+      const visibleFallback = fallbackMessagesStore.filter(
+        (m) =>
+          !m.recipient_steam_id ||
+          m.sender_steam_id === session.steam_id ||
+          m.recipient_steam_id === session.steam_id
+      );
       res.json({
         drivers: [],
         cars: [],
         races: [],
         results: [],
         media: [],
+        messages: visibleFallback,
         supabaseConnected: false,
         supabaseError: null,
       });
@@ -389,7 +466,7 @@ async function startServer() {
     }
 
     try {
-      const [driversRes, carsRes, racesRes, resultsRes, mediaRes] = await Promise.all([
+      const [driversRes, carsRes, racesRes, resultsRes, mediaRes, messagesRes] = await Promise.all([
         sb.from('drivers').select('*, favorite_car:cars(*)').order('car_number', { ascending: true, nullsFirst: false }),
         sb.from('cars').select('*').order('manufacturer', { ascending: true }),
         sb.from('races').select('*').order('race_date', { ascending: false }),
@@ -401,6 +478,11 @@ async function startServer() {
           .from('race_media')
           .select('*, race:races(id,title,track_name,race_date)')
           .order('created_at', { ascending: false }),
+        sb
+          .from('driver_messages')
+          .select('*, sender:drivers!driver_messages_sender_steam_id_fkey(steam_id,steam_name,avatar_url,car_number)')
+          .order('created_at', { ascending: true })
+          .limit(200),
       ]);
 
       const firstError =
@@ -410,12 +492,21 @@ async function startServer() {
         resultsRes.error ||
         mediaRes.error;
 
+      const rawMessages = messagesRes.error ? fallbackMessagesStore : messagesRes.data ?? [];
+      const visibleMessages = rawMessages.filter(
+        (m) =>
+          !m.recipient_steam_id ||
+          m.sender_steam_id === session.steam_id ||
+          m.recipient_steam_id === session.steam_id
+      );
+
       res.json({
         drivers: driversRes.data ?? [],
         cars: carsRes.data ?? [],
         races: racesRes.data ?? [],
         results: resultsRes.data ?? [],
         media: mediaRes.data ?? [],
+        messages: visibleMessages,
         supabaseConnected: !firstError,
         supabaseError: formatSupabaseError(firstError?.message),
       });
@@ -426,10 +517,66 @@ async function startServer() {
         races: [],
         results: [],
         media: [],
+        messages: [],
         supabaseConnected: false,
         supabaseError: formatSupabaseError(err instanceof Error ? err.message : 'Erreur Supabase'),
       });
     }
+  });
+
+  // Driver messaging: send message (team channel or private DM)
+  app.post('/api/messages', requireAuth, async (req, res) => {
+    const session = (req as Request & { session?: SessionPayload }).session!;
+    const { recipient_steam_id, content } = req.body as {
+      recipient_steam_id?: string | null;
+      content?: string;
+    };
+
+    const trimmed = (content || '').trim();
+    if (!trimmed) {
+      res.status(400).json({ error: 'Le message ne peut pas être vide.' });
+      return;
+    }
+
+    const recipient = recipient_steam_id ? recipient_steam_id.trim() : null;
+    const sb = getSupabaseAdmin();
+
+    if (sb && hasWriteSupabase()) {
+      const { data, error } = await sb
+        .from('driver_messages')
+        .insert({
+          sender_steam_id: session.steam_id,
+          recipient_steam_id: recipient,
+          content: trimmed,
+        })
+        .select('*, sender:drivers!driver_messages_sender_steam_id_fkey(steam_id,steam_name,avatar_url,car_number)')
+        .single();
+
+      if (!error && data) {
+        broadcastEvent('message:created', data as Record<string, unknown>, recipient);
+        res.json({ message: data });
+        return;
+      }
+    }
+
+    const fallbackMsg = {
+      id: crypto.randomUUID(),
+      sender_steam_id: session.steam_id,
+      recipient_steam_id: recipient,
+      content: trimmed,
+      created_at: new Date().toISOString(),
+      sender: {
+        steam_id: session.steam_id,
+        steam_name: session.steam_name,
+        avatar_url: session.avatar_url ?? null,
+      },
+    };
+    fallbackMessagesStore.push(fallbackMsg);
+    if (fallbackMessagesStore.length > 300) {
+      fallbackMessagesStore.shift();
+    }
+    broadcastEvent('message:created', fallbackMsg, recipient);
+    res.json({ message: fallbackMsg });
   });
 
   // Driver updates their own profile (pseudo, avatar, favorite car, etc.)
@@ -520,6 +667,11 @@ async function startServer() {
       avatar_url: finalAvatarUrl,
     });
 
+    broadcastEvent('profile:updated', {
+      steam_id: session.steam_id,
+      steam_name: nextSteamName,
+    });
+
     res.json({ driver: data });
   });
 
@@ -572,6 +724,12 @@ async function startServer() {
       res.status(400).json({ error: error.message });
       return;
     }
+    broadcastEvent('race:created', {
+      id: data.id,
+      title: data.title,
+      track_name: data.track_name,
+      race_date: data.race_date,
+    });
     res.json({ race: data });
   });
 
