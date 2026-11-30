@@ -71,13 +71,17 @@ function hasWriteSupabase(): boolean {
 }
 
 function getBaseUrl(req: Request): string {
+  const forwardedHost = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim();
+  const rawHost = forwardedHost || req.headers.host || '';
+  if (rawHost && !rawHost.startsWith('127.0.0.1')) {
+    const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+    return `${proto}://${rawHost}`.replace(/\/$/, '');
+  }
   const envUrl = process.env.APP_URL;
   if (envUrl && !envUrl.includes('MY_APP_URL')) {
     return envUrl.replace(/\/$/, '');
   }
-  const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0] || req.protocol || 'https';
-  const host = req.headers['x-forwarded-host'] || req.headers.host || `localhost:${PORT}`;
-  return `${proto}://${host}`;
+  return `http://localhost:${PORT}`;
 }
 
 function signSession(payload: SessionPayload): string {
@@ -319,17 +323,19 @@ async function startServer() {
         exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
       };
 
+      const signedToken = signSession(sessionPayload);
       setSessionCookie(res, sessionPayload);
+      const targetOrigin = getBaseUrl(req);
 
       res.send(`
         <html>
           <body style="background:#07070A;color:#F8FAFC;font-family:sans-serif;padding:24px;">
             <script>
               if (window.opener) {
-                window.opener.postMessage({ type: 'STEAM_AUTH_SUCCESS' }, '*');
+                window.opener.postMessage({ type: 'STEAM_AUTH_SUCCESS', token: ${JSON.stringify(signedToken)} }, ${JSON.stringify(targetOrigin)});
                 window.close();
               } else {
-                window.location.href = '/';
+                window.location.href = '/?steam_token=' + encodeURIComponent(${JSON.stringify(signedToken)});
               }
             </script>
             <p>Authentification Steam réussie. Fermeture de la fenêtre...</p>
@@ -343,6 +349,31 @@ async function startServer() {
   };
 
   app.get(['/auth/steam/callback', '/auth/steam/callback/'], steamCallbackHandler);
+
+  app.post('/api/auth/steam/exchange', async (req, res) => {
+    const { token } = req.body as { token?: string };
+    const verified = verifySessionToken(token);
+    if (!verified) {
+      res.status(401).json({ error: 'Jeton Steam invalide ou expiré.' });
+      return;
+    }
+    const resolved = await resolveDriverAndRole(verified.steam_id, verified.steam_name, verified.avatar_url);
+    const refreshedPayload: SessionPayload = {
+      steam_id: verified.steam_id,
+      steam_name: resolved.steam_name,
+      avatar_url: resolved.avatar_url,
+      role: verified.role === 'founder' ? 'founder' : resolved.role,
+      auth_method: verified.auth_method,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    };
+    setSessionCookie(res, refreshedPayload);
+    res.json({
+      session: {
+        ...refreshedPayload,
+        driver: resolved.driver,
+      },
+    });
+  });
 
   // Direct SteamID64 verification endpoint (for pre-configured drivers or initial setup test)
   app.post('/api/auth/steam/id-login', async (req, res) => {

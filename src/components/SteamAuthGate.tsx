@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowRight, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import type { AuthSession, ConfigStatus } from '../types/racing';
-import { getClientSupabase, safeFetchJson, saveStoredStaticSession } from '../utils/api';
+import { resolveStaticSteamSession, safeFetchJson } from '../utils/api';
 import { isValidSteamId64 } from '../utils/formatters';
 import { PorscheShowcase } from './PorscheShowcase';
 
@@ -25,18 +25,41 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
       if (!origin.endsWith('.run.app') && !origin.includes('localhost') && origin !== window.location.origin) {
         return;
       }
+
       if (event.data?.type === 'STEAM_AUTH_SUCCESS') {
         setLoadingSteam(true);
         try {
-          const resp = await fetch('/api/auth/me');
-          const json = (await resp.json()) as { session: AuthSession | null };
-          if (json.session) {
-            onAuthenticated(json.session);
+          if (typeof event.data?.token === 'string' && event.data.token.length > 0) {
+            const exchangeRes = await safeFetchJson<{ session?: AuthSession; error?: string }>(
+              '/api/auth/steam/exchange',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: event.data.token }),
+              }
+            );
+            if (exchangeRes.ok && exchangeRes.data?.session) {
+              onAuthenticated(exchangeRes.data.session);
+              return;
+            }
+          }
+
+          const meRes = await safeFetchJson<{ session: AuthSession | null }>('/api/auth/me');
+          if (meRes.ok && meRes.data?.session) {
+            onAuthenticated(meRes.data.session);
           } else {
             setErrorMsg('Session Steam introuvable après validation.');
           }
         } catch {
           setErrorMsg('Impossible de récupérer la session Steam.');
+        } finally {
+          setLoadingSteam(false);
+        }
+      } else if (event.data?.type === 'STEAM_OPENID_STATIC_SUCCESS' && isValidSteamId64(String(event.data?.steamId || ''))) {
+        setLoadingSteam(true);
+        try {
+          const staticSession = await resolveStaticSteamSession(String(event.data.steamId), 'steam_openid', 'driver');
+          onAuthenticated(staticSession);
         } finally {
           setLoadingSteam(false);
         }
@@ -55,19 +78,45 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
     setLoadingSteam(true);
     try {
       const res = await safeFetchJson<{ url: string }>('/api/auth/steam/url');
-      if (!res.ok || !res.data?.url) {
-        setErrorMsg(
-          'La connexion popup Steam OpenID nécessite le serveur Node (server.ts). Sur hébergement statique GitHub Pages, utilisez « Saisir un SteamID64 directement » ci-dessous.'
-        );
-        setShowManualSteam(true);
-        setLoadingSteam(false);
+      if (res.ok && res.data?.url) {
+        const popup = window.open(res.data.url, 'steam_openid_login', 'width=820,height=720');
+        if (!popup) {
+          if (window.self === window.top) {
+            window.location.assign(res.data.url);
+            return;
+          }
+          setErrorMsg(
+            'La fenêtre Steam a été bloquée par votre navigateur. Autorisez les pop-ups ou utilisez la connexion par SteamID64 ci-dessous.'
+          );
+          setShowManualSteam(true);
+          setLoadingSteam(false);
+        }
         return;
       }
-      const popup = window.open(res.data.url, 'steam_openid_login', 'width=820,height=720');
-      if (!popup) {
-        setErrorMsg('La fenêtre Steam a été bloquée par votre navigateur. Autorisez les fenêtres pop-up ou utilisez la connexion par SteamID64.');
-        setLoadingSteam(false);
+
+      // Static hosting (GitHub Pages): redirect directly via Steam OpenID 2.0
+      const returnTo = `${window.location.origin}${window.location.pathname}`;
+      const params = new URLSearchParams({
+        'openid.ns': 'http://specs.openid.net/auth/2.0',
+        'openid.mode': 'checkid_setup',
+        'openid.return_to': returnTo,
+        'openid.realm': window.location.origin,
+        'openid.identity': 'http://specs.openid.net/auth/2.0/identifier_select',
+        'openid.claimed_id': 'http://specs.openid.net/auth/2.0/identifier_select',
+      });
+      const steamUrl = `https://steamcommunity.com/openid/login?${params.toString()}`;
+
+      if (window.self !== window.top) {
+        const popup = window.open(steamUrl, 'steam_openid_login', 'width=820,height=720');
+        if (!popup) {
+          setErrorMsg('Autorisez les fenêtres pop-up pour vous connecter avec Steam.');
+          setShowManualSteam(true);
+          setLoadingSteam(false);
+        }
+        return;
       }
+
+      window.location.assign(steamUrl);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erreur Steam OpenID.');
       setLoadingSteam(false);
@@ -104,25 +153,7 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
 
       // If running on static GitHub Pages (no backend /api/*), resolve from client Supabase or preview session
       if (res.status === 404 || res.status === 0 || !res.data) {
-        const sb = getClientSupabase();
-        let driverData = null;
-        if (sb) {
-          const { data } = await sb
-            .from('drivers')
-            .select('*, favorite_car:cars(*)')
-            .eq('steam_id', cleaned)
-            .maybeSingle();
-          driverData = data;
-        }
-        const staticSession: AuthSession = {
-          steam_id: cleaned,
-          steam_name: driverData?.steam_name || `Pilote ${cleaned.slice(-4)}`,
-          avatar_url: driverData?.avatar_url || null,
-          role: driverData?.role === 'founder' ? 'founder' : !sb ? previewRole : 'driver',
-          auth_method: 'steam_id_entry',
-          driver: driverData,
-        };
-        saveStoredStaticSession(staticSession);
+        const staticSession = await resolveStaticSteamSession(cleaned, 'steam_id_entry', previewRole);
         onAuthenticated(staticSession);
         return;
       }

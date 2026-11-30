@@ -61,6 +61,34 @@ export function saveStoredStaticSession(session: AuthSession | null) {
   }
 }
 
+export async function resolveStaticSteamSession(
+  steamId: string,
+  authMethod: 'steam_openid' | 'steam_id_entry',
+  previewRole: 'founder' | 'driver' = 'driver'
+): Promise<AuthSession> {
+  const sb = getClientSupabase();
+  let driverData = null;
+  if (sb) {
+    const { data } = await sb
+      .from('drivers')
+      .select('*, favorite_car:cars(*)')
+      .eq('steam_id', steamId)
+      .maybeSingle();
+    driverData = data;
+  }
+
+  const session: AuthSession = {
+    steam_id: steamId,
+    steam_name: driverData?.steam_name || `Pilote ${steamId.slice(-4)}`,
+    avatar_url: driverData?.avatar_url || null,
+    role: driverData?.role === 'founder' ? 'founder' : !sb ? previewRole : 'driver',
+    auth_method: authMethod,
+    driver: driverData,
+  };
+  saveStoredStaticSession(session);
+  return session;
+}
+
 export async function fetchPortalOverviewDirectSupabase(
   currentSteamId?: string
 ): Promise<PortalData> {

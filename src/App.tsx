@@ -13,6 +13,7 @@ import type { AuthSession, ConfigStatus, DriverMessage, PortalData, ToastItem } 
 import {
   fetchPortalOverviewDirectSupabase,
   getStoredStaticSession,
+  resolveStaticSteamSession,
   safeFetchJson,
   saveStoredStaticSession,
 } from './utils/api';
@@ -124,6 +125,65 @@ function PortalApp() {
     let mounted = true;
     async function bootstrap() {
       try {
+        const searchParams = new URLSearchParams(window.location.search);
+        const openIdMode = searchParams.get('openid.mode');
+        const openIdClaimed = searchParams.get('openid.claimed_id') || '';
+        const steamToken = searchParams.get('steam_token');
+
+        if (openIdMode === 'cancel') {
+          if (window.opener) {
+            window.opener.postMessage({ type: 'STEAM_AUTH_CANCELLED' }, window.location.origin);
+            window.close();
+            return;
+          }
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          if (mounted) addToast('Connexion Steam annulée', undefined, 'warning');
+        } else if (openIdMode === 'id_res') {
+          const idMatch = openIdClaimed.match(/^https?:\/\/steamcommunity\.com\/openid\/id\/(\d{17})$/);
+          if (idMatch) {
+            const steamId = idMatch[1];
+            if (window.opener) {
+              window.opener.postMessage(
+                { type: 'STEAM_OPENID_STATIC_SUCCESS', steamId },
+                window.location.origin
+              );
+              window.close();
+              return;
+            }
+            window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+            const staticSession = await resolveStaticSteamSession(steamId, 'steam_openid', 'driver');
+            if (!mounted) return;
+            setSession(staticSession);
+            addToast('Connexion Steam réussie', `Bienvenue ${staticSession.steam_name}`, 'success');
+            const direct = await fetchPortalOverviewDirectSupabase(staticSession.steam_id);
+            if (mounted) setPortalData(direct);
+            return;
+          }
+        } else if (steamToken) {
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          const exchangeRes = await safeFetchJson<{ session?: AuthSession }>(
+            '/api/auth/steam/exchange',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ token: steamToken }),
+            }
+          );
+          if (mounted && exchangeRes.ok && exchangeRes.data?.session) {
+            setSession(exchangeRes.data.session);
+            addToast(
+              'Connexion Steam réussie',
+              `Bienvenue ${exchangeRes.data.session.steam_name}`,
+              'success'
+            );
+            const dataRes = await safeFetchJson<PortalData>('/api/portal/overview');
+            if (mounted && dataRes.ok && dataRes.data) {
+              setPortalData(dataRes.data);
+            }
+            return;
+          }
+        }
+
         const [meRes, cfgRes] = await Promise.all([
           safeFetchJson<{ session: AuthSession | null }>('/api/auth/me'),
           safeFetchJson<ConfigStatus>('/api/config-status'),
@@ -155,7 +215,7 @@ function PortalApp() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [addToast]);
 
   // Subscribe to Server-Sent Events when backend is available
   useEffect(() => {
