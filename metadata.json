@@ -1,0 +1,6 @@
+{
+  "name": "Twenty-One Racing Team",
+  "description": "Portail officiel Team & Racing pour Twenty-One Racing Team — connexion Steam ID, gestion des 18 pilotes, courses du vendredi, télémétrie et galerie média.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
