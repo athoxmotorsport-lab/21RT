@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowRight, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import type { AuthSession, ConfigStatus } from '../types/racing';
+import { getClientSupabase, safeFetchJson, saveStoredStaticSession } from '../utils/api';
 import { isValidSteamId64 } from '../utils/formatters';
 import { PorscheShowcase } from './PorscheShowcase';
 
@@ -53,10 +54,16 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
     setErrorMsg(null);
     setLoadingSteam(true);
     try {
-      const resp = await fetch('/api/auth/steam/url');
-      if (!resp.ok) throw new Error('Erreur de génération du lien Steam.');
-      const { url } = (await resp.json()) as { url: string };
-      const popup = window.open(url, 'steam_openid_login', 'width=820,height=720');
+      const res = await safeFetchJson<{ url: string }>('/api/auth/steam/url');
+      if (!res.ok || !res.data?.url) {
+        setErrorMsg(
+          'La connexion popup Steam OpenID nécessite le serveur Node (server.ts). Sur hébergement statique GitHub Pages, utilisez « Saisir un SteamID64 directement » ci-dessous.'
+        );
+        setShowManualSteam(true);
+        setLoadingSteam(false);
+        return;
+      }
+      const popup = window.open(res.data.url, 'steam_openid_login', 'width=820,height=720');
       if (!popup) {
         setErrorMsg('La fenêtre Steam a été bloquée par votre navigateur. Autorisez les fenêtres pop-up ou utilisez la connexion par SteamID64.');
         setLoadingSteam(false);
@@ -70,27 +77,57 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    if (!isValidSteamId64(steamIdInput)) {
+    const cleaned = steamIdInput.trim();
+    if (!isValidSteamId64(cleaned)) {
       setErrorMsg('Veuillez saisir un SteamID64 valide (17 chiffres commençant par 7656119).');
       return;
     }
 
     setSubmittingManual(true);
     try {
-      const resp = await fetch('/api/auth/steam/id-login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          steamId: steamIdInput.trim(),
-          previewRole,
-        }),
-      });
-      const json = (await resp.json()) as { session?: AuthSession; error?: string };
-      if (!resp.ok || !json.session) {
-        setErrorMsg(json.error || 'Connexion impossible avec ce Steam ID.');
+      const res = await safeFetchJson<{ session?: AuthSession; error?: string }>(
+        '/api/auth/steam/id-login',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            steamId: cleaned,
+            previewRole,
+          }),
+        }
+      );
+
+      if (res.data?.session && res.ok) {
+        onAuthenticated(res.data.session);
         return;
       }
-      onAuthenticated(json.session);
+
+      // If running on static GitHub Pages (no backend /api/*), resolve from client Supabase or preview session
+      if (res.status === 404 || res.status === 0 || !res.data) {
+        const sb = getClientSupabase();
+        let driverData = null;
+        if (sb) {
+          const { data } = await sb
+            .from('drivers')
+            .select('*, favorite_car:cars(*)')
+            .eq('steam_id', cleaned)
+            .maybeSingle();
+          driverData = data;
+        }
+        const staticSession: AuthSession = {
+          steam_id: cleaned,
+          steam_name: driverData?.steam_name || `Pilote ${cleaned.slice(-4)}`,
+          avatar_url: driverData?.avatar_url || null,
+          role: driverData?.role === 'founder' ? 'founder' : !sb ? previewRole : 'driver',
+          auth_method: 'steam_id_entry',
+          driver: driverData,
+        };
+        saveStoredStaticSession(staticSession);
+        onAuthenticated(staticSession);
+        return;
+      }
+
+      setErrorMsg(res.data?.error || 'Connexion impossible avec ce Steam ID.');
     } catch {
       setErrorMsg('Erreur réseau lors de la vérification du Steam ID.');
     } finally {
@@ -107,7 +144,7 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
         <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-8 px-6 py-4">
           <div className="flex items-center gap-3.5 whitespace-nowrap shrink-0">
             <img
-              src="/assets/aistudio/logo_21RT_2b9235f6.jpg"
+              src="./assets/aistudio/logo_21RT_2b9235f6.jpg"
               alt="Logo Twenty-One Racing Team"
               referrerPolicy="no-referrer"
               className="h-11 w-11 rounded object-contain bg-black"
@@ -166,7 +203,7 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
                     </p>
                   </div>
                   <img
-                    src="/assets/aistudio/logo_21RT_2b9235f6.jpg"
+                    src="./assets/aistudio/logo_21RT_2b9235f6.jpg"
                     alt="21RT"
                     referrerPolicy="no-referrer"
                     className="h-10 w-10 rounded object-contain bg-black"

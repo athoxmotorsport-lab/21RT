@@ -29,7 +29,7 @@ export function PortalHeader({ session, activeTab, onSelectTab, onLogout }: Port
           className="flex items-center gap-3 text-left whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#9EE600]"
         >
           <img
-            src="/assets/aistudio/logo_21RT_2b9235f6.jpg"
+            src="./assets/aistudio/logo_21RT_2b9235f6.jpg"
             alt="Twenty-One Racing Team"
             referrerPolicy="no-referrer"
             className="h-9 w-9 rounded object-contain bg-black"

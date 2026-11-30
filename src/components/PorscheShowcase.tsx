@@ -21,7 +21,7 @@ export function PorscheShowcase() {
       {/* Cropped strictly to top 3/4 Porsche GT3 studio view from attached livery sheet (1672x941 -> top 59%) */}
       <div className="relative w-full aspect-[1672/565] overflow-hidden rounded-sm">
         <img
-          src="/assets/aistudio/file_000000008f9481f4b3da1b8b3aeb8e8c_bfaa7818.png"
+          src="./assets/aistudio/file_000000008f9481f4b3da1b8b3aeb8e8c_bfaa7818.png"
           alt="Porsche 992 R GT3 livrée Twenty-One Racing Team vert acide, orange et blanc"
           referrerPolicy="no-referrer"
           className="w-full h-[168%] max-w-none object-cover object-top scale-[1.01] contrast-[1.06] saturate-[1.06]"

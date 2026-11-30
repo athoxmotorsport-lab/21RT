@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { FounderConsole } from './components/FounderConsole';
 import { MediaView } from './components/MediaView';
@@ -8,6 +8,12 @@ import { StandingsView } from './components/StandingsView';
 import { SteamAuthGate } from './components/SteamAuthGate';
 import { TeamView } from './components/TeamView';
 import type { AuthSession, ConfigStatus, PortalData } from './types/racing';
+import {
+  fetchPortalOverviewDirectSupabase,
+  getStoredStaticSession,
+  safeFetchJson,
+  saveStoredStaticSession,
+} from './utils/api';
 
 const EMPTY_PORTAL_DATA: PortalData = {
   drivers: [],
@@ -19,7 +25,47 @@ const EMPTY_PORTAL_DATA: PortalData = {
   supabaseError: null,
 };
 
-export default function App() {
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class PortalErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(err: Error): ErrorBoundaryState {
+    return { hasError: true, message: err.message || 'Erreur inattendue' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Portal runtime error:', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-[#07070A] p-6 text-white">
+          <div className="max-w-lg rounded-lg border border-[#FF6A00]/40 bg-[#0E0F13] p-6 space-y-3">
+            <h1 className="font-display text-2xl font-bold uppercase text-[#FF6A00]">
+              Erreur de chargement du portail
+            </h1>
+            <p className="text-sm text-slate-300">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded bg-[#9EE600] px-4 py-2 text-xs font-bold uppercase text-[#07070A]"
+            >
+              Recharger la page
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function PortalApp() {
   const [checkingAuth, setCheckingAuth] = useState(true);
   const [session, setSession] = useState<AuthSession | null>(null);
   const [configStatus, setConfigStatus] = useState<ConfigStatus | null>(null);
@@ -30,22 +76,21 @@ export default function App() {
   const refreshAuthAndData = useCallback(async () => {
     setLoadingData(true);
     try {
-      const [meResp, dataResp] = await Promise.all([
-        fetch('/api/auth/me'),
-        fetch('/api/portal/overview'),
+      const [meRes, dataRes] = await Promise.all([
+        safeFetchJson<{ session: AuthSession | null }>('/api/auth/me'),
+        safeFetchJson<PortalData>('/api/portal/overview'),
       ]);
-      if (meResp.ok) {
-        const { session: refreshedSession } = (await meResp.json()) as {
-          session: AuthSession | null;
-        };
-        if (refreshedSession) setSession(refreshedSession);
+
+      if (meRes.ok && meRes.data?.session) {
+        setSession(meRes.data.session);
       }
-      if (dataResp.ok) {
-        const json = (await dataResp.json()) as PortalData;
-        setPortalData(json);
+
+      if (dataRes.ok && dataRes.data) {
+        setPortalData(dataRes.data);
+      } else if (dataRes.status === 404 || dataRes.status === 0) {
+        const direct = await fetchPortalOverviewDirectSupabase();
+        setPortalData(direct);
       }
-    } catch {
-      // Keep previous state on transient network error
     } finally {
       setLoadingData(false);
     }
@@ -55,24 +100,28 @@ export default function App() {
     let mounted = true;
     async function bootstrap() {
       try {
-        const [meResp, cfgResp] = await Promise.all([
-          fetch('/api/auth/me'),
-          fetch('/api/config-status'),
+        const [meRes, cfgRes] = await Promise.all([
+          safeFetchJson<{ session: AuthSession | null }>('/api/auth/me'),
+          safeFetchJson<ConfigStatus>('/api/config-status'),
         ]);
         if (!mounted) return;
-        if (cfgResp.ok) {
-          setConfigStatus((await cfgResp.json()) as ConfigStatus);
+        if (cfgRes.ok && cfgRes.data) {
+          setConfigStatus(cfgRes.data);
         }
-        if (meResp.ok) {
-          const { session: currentSession } = (await meResp.json()) as {
-            session: AuthSession | null;
-          };
-          if (currentSession) {
-            setSession(currentSession);
-            const dataResp = await fetch('/api/portal/overview');
-            if (mounted && dataResp.ok) {
-              setPortalData((await dataResp.json()) as PortalData);
-            }
+
+        if (meRes.ok && meRes.data?.session) {
+          setSession(meRes.data.session);
+          const dataRes = await safeFetchJson<PortalData>('/api/portal/overview');
+          if (mounted && dataRes.ok && dataRes.data) {
+            setPortalData(dataRes.data);
+          }
+        } else if (meRes.status === 404 || meRes.status === 0) {
+          // Static hosting mode (e.g., GitHub Pages)
+          const staticSession = getStoredStaticSession();
+          if (staticSession && mounted) {
+            setSession(staticSession);
+            const direct = await fetchPortalOverviewDirectSupabase();
+            if (mounted) setPortalData(direct);
           }
         }
       } finally {
@@ -95,7 +144,8 @@ export default function App() {
   );
 
   const handleLogout = useCallback(async () => {
-    await fetch('/api/auth/logout', { method: 'POST' });
+    await safeFetchJson('/api/auth/logout', { method: 'POST' });
+    saveStoredStaticSession(null);
     setSession(null);
     setPortalData(EMPTY_PORTAL_DATA);
     setActiveTab('team');
@@ -106,7 +156,7 @@ export default function App() {
       <div className="flex min-h-screen items-center justify-center bg-[#07070A] text-slate-400">
         <div className="flex items-center gap-3 text-sm font-medium">
           <img
-            src="/assets/aistudio/logo_21RT_2b9235f6.jpg"
+            src="./assets/aistudio/logo_21RT_2b9235f6.jpg"
             alt="Twenty-One Racing Team"
             referrerPolicy="no-referrer"
             className="h-9 w-9 rounded object-contain bg-black"
@@ -202,5 +252,13 @@ export default function App() {
         </div>
       </footer>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <PortalErrorBoundary>
+      <PortalApp />
+    </PortalErrorBoundary>
   );
 }
