@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { CalendarPlus, Database, ImagePlus, Terminal } from 'lucide-react';
+import { CalendarPlus, Database, ImagePlus, RefreshCw, Search, Terminal } from 'lucide-react';
 import type { ConfigStatus, Race } from '../types/racing';
+import { safeFetchJson } from '../utils/api';
 
 interface FounderConsoleProps {
   races: Race[];
@@ -43,12 +44,18 @@ export function FounderConsole({
     null
   );
 
+  // Legacy inspection & migration
+  const [inspectingLegacy, setInspectingLegacy] = useState(false);
+  const [legacyTables, setLegacyTables] = useState<Array<{ name: string; count: number; columns: string[] }> | null>(null);
+  const [migratingLegacy, setMigratingLegacy] = useState(false);
+  const [migrationFeedback, setMigrationFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
   const handleCreateRace = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingRace(true);
     setRaceFeedback(null);
     try {
-      const resp = await fetch('/api/founder/races', {
+      const res = await safeFetchJson<{ error?: string }>('/api/founder/races', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -61,9 +68,8 @@ export function FounderConsole({
           notes: raceNotes,
         }),
       });
-      const json = (await resp.json()) as { error?: string };
-      if (!resp.ok) {
-        const msg = json.error || 'Impossible de créer la course.';
+      if (!res.ok) {
+        const msg = res.data?.error || 'Impossible de créer la course.';
         setRaceFeedback({
           type: 'err',
           text: msg,
@@ -79,8 +85,6 @@ export function FounderConsole({
       setRaceDate('');
       setRaceNotes('');
       await onDataCreated();
-    } catch {
-      setRaceFeedback({ type: 'err', text: 'Erreur réseau lors de la création de la course.' });
     } finally {
       setSavingRace(false);
     }
@@ -105,7 +109,7 @@ export function FounderConsole({
     setSavingMedia(true);
     setMediaFeedback(null);
     try {
-      const resp = await fetch('/api/founder/media', {
+      const res = await safeFetchJson<{ error?: string }>('/api/founder/media', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -118,9 +122,8 @@ export function FounderConsole({
           content_type: mediaContentType || undefined,
         }),
       });
-      const json = (await resp.json()) as { error?: string };
-      if (!resp.ok) {
-        const msg = json.error || 'Impossible de publier le média.';
+      if (!res.ok) {
+        const msg = res.data?.error || 'Impossible de publier le média.';
         setMediaFeedback({
           type: 'err',
           text: msg,
@@ -137,10 +140,67 @@ export function FounderConsole({
       setMediaBase64('');
       setMediaFileName('');
       await onDataCreated();
-    } catch {
-      setMediaFeedback({ type: 'err', text: 'Erreur réseau lors de l’envoi du média.' });
     } finally {
       setSavingMedia(false);
+    }
+  };
+
+  const handleInspectLegacy = async () => {
+    setInspectingLegacy(true);
+    setMigrationFeedback(null);
+    try {
+      const res = await safeFetchJson<{
+        tables?: Array<{ name: string; count: number; columns: string[] }>;
+        error?: string;
+      }>('/api/founder/legacy/inspect');
+      if (!res.ok) {
+        setMigrationFeedback({
+          type: 'err',
+          text:
+            res.data?.error ||
+            (res.status === 404 || res.status === 0
+              ? 'Cette action nécessite l’aperçu serveur AI Studio (non disponible en mode statique GitHub Pages).'
+              : 'Impossible d’inspecter l’ancienne base.'),
+        });
+        return;
+      }
+      setLegacyTables(res.data?.tables || []);
+    } finally {
+      setInspectingLegacy(false);
+    }
+  };
+
+  const handleMigrateLegacy = async () => {
+    setMigratingLegacy(true);
+    setMigrationFeedback(null);
+    try {
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        carsImported?: number;
+        driversImported?: number;
+        warnings?: string[];
+        error?: string;
+      }>('/api/founder/legacy/migrate', { method: 'POST' });
+      if (!res.ok) {
+        const msg =
+          res.data?.error ||
+          (res.status === 404 || res.status === 0
+            ? 'Cette action nécessite l’aperçu serveur AI Studio (non disponible en mode statique GitHub Pages).'
+            : 'Échec de la migration.');
+        setMigrationFeedback({ type: 'err', text: msg });
+        onNotify?.('Migration impossible', msg, 'warning');
+        return;
+      }
+      const summary = `${res.data?.carsImported ?? 0} voiture(s) ACC et ${res.data?.driversImported ?? 0} pilote(s) importés.${
+        res.data?.warnings && res.data.warnings.length > 0
+          ? ` (${res.data.warnings.join(' · ')})`
+          : ''
+      }`;
+      setMigrationFeedback({ type: 'ok', text: summary });
+      onNotify?.('Migration terminée', summary, 'success');
+      await onDataCreated();
+    } finally {
+      setMigratingLegacy(false);
     }
   };
 
@@ -445,27 +505,69 @@ export function FounderConsole({
           </div>
         </div>
 
-        <div className="rounded border border-white/10 bg-[#07070A] p-4 text-xs text-slate-300 space-y-2">
-          <div className="flex items-center gap-2 font-semibold text-white">
-            <Terminal className="h-4 w-4 text-[#9EE600]" />
-            <span>Étapes pour finaliser la reprise de vos données</span>
+        <div className="rounded border border-white/10 bg-[#07070A] p-4 text-xs text-slate-300 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 font-semibold text-white">
+              <Terminal className="h-4 w-4 text-[#9EE600]" />
+              <span>Reprise des données depuis l’ancienne base (twjpjzalyvbsdpbzhqln)</span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                onClick={handleInspectLegacy}
+                disabled={inspectingLegacy}
+                className="inline-flex items-center gap-1.5 rounded border border-white/15 bg-[#14161D] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:border-white/30 disabled:opacity-60 whitespace-nowrap"
+              >
+                <Search className="h-3.5 w-3.5 text-[#9EE600]" />
+                <span>{inspectingLegacy ? 'Inspection...' : 'Inspecter l’ancienne base'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleMigrateLegacy}
+                disabled={migratingLegacy}
+                className="inline-flex items-center gap-1.5 rounded bg-[#9EE600] px-3.5 py-2 text-xs font-bold uppercase text-[#07070A] transition-colors hover:bg-[#B4FF1A] disabled:opacity-60 whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${migratingLegacy ? 'animate-spin' : ''}`} />
+                <span>{migratingLegacy ? 'Migration...' : 'Migrer pilotes & voitures ACC'}</span>
+              </button>
+            </div>
           </div>
-          <ol className="list-decimal list-inside space-y-1 text-slate-400">
-            <li>
-              Inspection et alignement des tables/colonnes depuis l’ancienne base{' '}
-              <code className="font-mono text-slate-200">twjpjzalyvbsdpbzhqln</code> (profils,
-              voitures et structure des résultats JSON).
-            </li>
-            <li>
-              Création du schéma dans{' '}
-              <code className="font-mono text-slate-200">jquqmsikvsdymsoglmed</code> et import des
-              18 pilotes + voitures.
-            </li>
-            <li>
-              Configuration de votre <code className="font-mono text-slate-200">FOUNDER_STEAM_ID</code>{' '}
-              et <code className="font-mono text-slate-200">STEAM_API_KEY</code> dans les Secrets.
-            </li>
-          </ol>
+
+          {migrationFeedback && (
+            <div
+              className={`rounded border px-3.5 py-2.5 text-xs ${
+                migrationFeedback.type === 'ok'
+                  ? 'border-[#9EE600]/40 bg-[#9EE600]/10 text-[#9EE600]'
+                  : 'border-[#FF6A00]/40 bg-[#FF6A00]/10 text-orange-200'
+              }`}
+            >
+              {migrationFeedback.text}
+            </div>
+          )}
+
+          {legacyTables && (
+            <div className="space-y-2 border-t border-white/10 pt-3">
+              {legacyTables.length === 0 ? (
+                <p className="text-slate-400">Aucune table détectée dans l’ancienne base.</p>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {legacyTables.map((t) => (
+                    <div key={t.name} className="rounded border border-white/10 bg-[#0E0F13] p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono font-semibold text-white">{t.name}</span>
+                        <span className="font-mono tabular-nums text-[#9EE600]">{t.count} ligne(s)</span>
+                      </div>
+                      <div className="mt-1.5 font-mono text-[11px] text-slate-400 break-words">
+                        {t.columns.length > 0 ? t.columns.join(', ') : 'Table vide'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>

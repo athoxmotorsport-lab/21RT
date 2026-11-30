@@ -12,9 +12,11 @@ import { ToastContainer } from './components/ToastContainer';
 import type { AuthSession, ConfigStatus, DriverMessage, PortalData, ToastItem } from './types/racing';
 import {
   fetchPortalOverviewDirectSupabase,
+  getAuthToken,
   getStoredStaticSession,
   resolveStaticSteamSession,
   safeFetchJson,
+  saveAuthToken,
   saveStoredStaticSession,
 } from './utils/api';
 
@@ -161,15 +163,22 @@ function PortalApp() {
           }
         } else if (steamToken) {
           window.history.replaceState({}, '', window.location.pathname + window.location.hash);
-          const exchangeRes = await safeFetchJson<{ session?: AuthSession }>(
-            '/api/auth/steam/exchange',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ token: steamToken }),
-            }
-          );
+          const [exchangeRes, cfgRes] = await Promise.all([
+            safeFetchJson<{ token?: string; session?: AuthSession }>(
+              '/api/auth/steam/exchange',
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: steamToken }),
+              }
+            ),
+            safeFetchJson<ConfigStatus>('/api/config-status'),
+          ]);
+          if (mounted && cfgRes.ok && cfgRes.data) {
+            setConfigStatus(cfgRes.data);
+          }
           if (mounted && exchangeRes.ok && exchangeRes.data?.session) {
+            saveAuthToken(exchangeRes.data.token || steamToken);
             setSession(exchangeRes.data.session);
             addToast(
               'Connexion Steam réussie',
@@ -185,7 +194,7 @@ function PortalApp() {
         }
 
         const [meRes, cfgRes] = await Promise.all([
-          safeFetchJson<{ session: AuthSession | null }>('/api/auth/me'),
+          safeFetchJson<{ token?: string; session: AuthSession | null }>('/api/auth/me'),
           safeFetchJson<ConfigStatus>('/api/config-status'),
         ]);
         if (!mounted) return;
@@ -194,6 +203,7 @@ function PortalApp() {
         }
 
         if (meRes.ok && meRes.data?.session) {
+          if (meRes.data.token) saveAuthToken(meRes.data.token);
           setSession(meRes.data.session);
           const dataRes = await safeFetchJson<PortalData>('/api/portal/overview');
           if (mounted && dataRes.ok && dataRes.data) {
@@ -222,7 +232,11 @@ function PortalApp() {
     if (!session || session.auth_method === undefined) return;
     let source: EventSource | null = null;
     try {
-      source = new EventSource('/api/events');
+      const apiToken = getAuthToken();
+      const eventsUrl = apiToken
+        ? `/api/events?token=${encodeURIComponent(apiToken)}`
+        : '/api/events';
+      source = new EventSource(eventsUrl);
 
       source.addEventListener('race:created', (e) => {
         try {
@@ -338,6 +352,7 @@ function PortalApp() {
 
   const handleLogout = useCallback(async () => {
     await safeFetchJson('/api/auth/logout', { method: 'POST' });
+    saveAuthToken(null);
     saveStoredStaticSession(null);
     setSession(null);
     setPortalData(EMPTY_PORTAL_DATA);

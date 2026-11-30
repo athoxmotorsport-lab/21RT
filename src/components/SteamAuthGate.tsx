@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import { ArrowRight, KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import type { AuthSession, ConfigStatus } from '../types/racing';
-import { resolveStaticSteamSession, safeFetchJson } from '../utils/api';
+import { resolveStaticSteamSession, safeFetchJson, saveAuthToken } from '../utils/api';
 import { isValidSteamId64 } from '../utils/formatters';
 import { PorscheShowcase } from './PorscheShowcase';
 
@@ -30,7 +30,7 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
         setLoadingSteam(true);
         try {
           if (typeof event.data?.token === 'string' && event.data.token.length > 0) {
-            const exchangeRes = await safeFetchJson<{ session?: AuthSession; error?: string }>(
+            const exchangeRes = await safeFetchJson<{ token?: string; session?: AuthSession; error?: string }>(
               '/api/auth/steam/exchange',
               {
                 method: 'POST',
@@ -39,13 +39,15 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
               }
             );
             if (exchangeRes.ok && exchangeRes.data?.session) {
+              saveAuthToken(exchangeRes.data.token || event.data.token);
               onAuthenticated(exchangeRes.data.session);
               return;
             }
           }
 
-          const meRes = await safeFetchJson<{ session: AuthSession | null }>('/api/auth/me');
+          const meRes = await safeFetchJson<{ token?: string; session: AuthSession | null }>('/api/auth/me');
           if (meRes.ok && meRes.data?.session) {
+            if (meRes.data.token) saveAuthToken(meRes.data.token);
             onAuthenticated(meRes.data.session);
           } else {
             setErrorMsg('Session Steam introuvable après validation.');
@@ -126,7 +128,8 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const cleaned = steamIdInput.trim();
+    const extracted = steamIdInput.trim().match(/7656119\d{10}/)?.[0] || steamIdInput.trim();
+    const cleaned = extracted;
     if (!isValidSteamId64(cleaned)) {
       setErrorMsg('Veuillez saisir un SteamID64 valide (17 chiffres commençant par 7656119).');
       return;
@@ -134,7 +137,7 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
 
     setSubmittingManual(true);
     try {
-      const res = await safeFetchJson<{ session?: AuthSession; error?: string }>(
+      const res = await safeFetchJson<{ token?: string; session?: AuthSession; error?: string }>(
         '/api/auth/steam/id-login',
         {
           method: 'POST',
@@ -147,6 +150,7 @@ export function SteamAuthGate({ configStatus, onAuthenticated }: SteamAuthGatePr
       );
 
       if (res.data?.session && res.ok) {
+        if (res.data.token) saveAuthToken(res.data.token);
         onAuthenticated(res.data.session);
         return;
       }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CarFront, Check, Search, ShieldCheck, Upload, UserRound } from 'lucide-react';
 import type { AuthSession, Car, Driver } from '../types/racing';
+import { safeFetchJson } from '../utils/api';
 
 interface TeamViewProps {
   session: AuthSession;
@@ -75,7 +76,7 @@ export function TeamView({
     setSaving(true);
     setSaveFeedback(null);
     try {
-      const resp = await fetch('/api/drivers/me', {
+      const res = await safeFetchJson<{ error?: string }>('/api/drivers/me', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -90,9 +91,8 @@ export function TeamView({
           bio,
         }),
       });
-      const json = (await resp.json()) as { error?: string };
-      if (!resp.ok) {
-        const msg = json.error || 'Impossible de mettre à jour votre profil.';
+      if (!res.ok) {
+        const msg = res.data?.error || 'Impossible de mettre à jour votre profil.';
         setSaveFeedback({
           type: 'err',
           text: msg,
@@ -109,8 +109,6 @@ export function TeamView({
         'success'
       );
       await onProfileSaved();
-    } catch {
-      setSaveFeedback({ type: 'err', text: 'Erreur réseau lors de la sauvegarde.' });
     } finally {
       setSaving(false);
     }

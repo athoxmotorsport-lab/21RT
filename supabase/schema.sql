@@ -102,12 +102,29 @@ alter table public.race_results enable row level security;
 alter table public.race_media enable row level security;
 alter table public.driver_messages enable row level security;
 
+drop policy if exists "Read cars" on public.cars;
 create policy "Read cars" on public.cars for select using (true);
+
+drop policy if exists "Read drivers" on public.drivers;
 create policy "Read drivers" on public.drivers for select using (true);
+
+drop policy if exists "Read races" on public.races;
 create policy "Read races" on public.races for select using (true);
+
+drop policy if exists "Read race_results" on public.race_results;
 create policy "Read race_results" on public.race_results for select using (true);
+
+drop policy if exists "Read race_media" on public.race_media;
 create policy "Read race_media" on public.race_media for select using (true);
+
+drop policy if exists "Read driver_messages" on public.driver_messages;
 create policy "Read driver_messages" on public.driver_messages for select using (true);
+
+-- Permissions PostgreSQL explicites (indispensable pour éviter "permission denied for table ...")
+grant usage on schema public to postgres, anon, authenticated, service_role;
+grant all privileges on all tables in schema public to postgres, service_role;
+grant all privileges on all sequences in schema public to postgres, service_role;
+grant select on all tables in schema public to anon, authenticated;
 
 -- Bucket Storage pour les photos des courses et avatars pilotes
 insert into storage.buckets (id, name, public)

@@ -24,6 +24,23 @@ function normalizeSupabaseUrl(raw: string | undefined, fallback: string): string
   return value.replace(/\/+$/, '');
 }
 
+function detectSupabaseKeyRole(key: string): 'service_role' | 'anon' | 'secret' | 'publishable' | 'unknown' | 'missing' {
+  if (!key) return 'missing';
+  if (key.startsWith('sb_secret_')) return 'secret';
+  if (key.startsWith('sb_publishable_')) return 'publishable';
+  const parts = key.split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as { role?: string };
+      if (payload.role === 'service_role') return 'service_role';
+      if (payload.role === 'anon') return 'anon';
+    } catch {
+      // ignore malformed jwt
+    }
+  }
+  return 'unknown';
+}
+
 function formatSupabaseError(message?: string | null): string | null {
   if (!message) return null;
   if (/<(!doctype|html|head|body)/i.test(message)) {
@@ -31,6 +48,9 @@ function formatSupabaseError(message?: string | null): string | null {
   }
   if (/could not find the table/i.test(message)) {
     return 'Les tables de la nouvelle base Supabase ne sont pas encore créées. Exécutez supabase/schema.sql dans le SQL Editor de jquqmsikvsdymsoglmed.';
+  }
+  if (/permission denied/i.test(message)) {
+    return 'Accès refusé sur les tables Supabase (permission denied). Exécutez les commandes GRANT SQL dans le SQL Editor de jquqmsikvsdymsoglmed et vérifiez que SUPABASE_SERVICE_ROLE_KEY utilise bien la clé service_role (et non anon).';
   }
   return message;
 }
@@ -47,7 +67,66 @@ const OLD_SUPABASE_URL = normalizeSupabaseUrl(
 );
 const OLD_SUPABASE_SERVICE_KEY = (process.env.OLD_SUPABASE_SERVICE_ROLE_KEY || '').trim();
 const STEAM_API_KEY = (process.env.STEAM_API_KEY || '').trim();
-const FOUNDER_STEAM_ID = (process.env.FOUNDER_STEAM_ID || '').trim();
+const DEFAULT_FOUNDER_STEAM_ID = '76561198882149357';
+const RAW_FOUNDER_STEAM_ID = (process.env.FOUNDER_STEAM_ID || '').trim();
+const resolvedFounderIds = new Set<string>([DEFAULT_FOUNDER_STEAM_ID]);
+const STEAM_ID64_BASE = 76561197960265728n;
+
+function parseSteamTokenToId64(token: string): string | null {
+  const cleaned = token.trim();
+  if (!cleaned) return null;
+  const id64Match = cleaned.match(/7656119\d{10}/);
+  if (id64Match) return id64Match[0];
+  const steam2Match = cleaned.match(/^STEAM_\d:(\d):(\d+)$/i);
+  if (steam2Match) {
+    const y = BigInt(steam2Match[1]);
+    const z = BigInt(steam2Match[2]);
+    return (STEAM_ID64_BASE + z * 2n + y).toString();
+  }
+  const steam3Match = cleaned.match(/^\[?U:1:(\d+)\]?$/i);
+  if (steam3Match) {
+    return (STEAM_ID64_BASE + BigInt(steam3Match[1])).toString();
+  }
+  const friendCodeMatch = cleaned.match(/^(\d{5,11})$/);
+  if (friendCodeMatch) {
+    return (STEAM_ID64_BASE + BigInt(friendCodeMatch[1])).toString();
+  }
+  return null;
+}
+
+for (const part of RAW_FOUNDER_STEAM_ID.split(/[\s,;]+/)) {
+  const id64 = parseSteamTokenToId64(part);
+  if (id64) resolvedFounderIds.add(id64);
+}
+
+const FOUNDER_STEAM_ID = Array.from(resolvedFounderIds)[0] || RAW_FOUNDER_STEAM_ID;
+
+async function ensureFounderIdsResolved(): Promise<Set<string>> {
+  if (resolvedFounderIds.size > 0 || !RAW_FOUNDER_STEAM_ID || !STEAM_API_KEY) {
+    return resolvedFounderIds;
+  }
+  for (const part of RAW_FOUNDER_STEAM_ID.split(/[\s,;]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const vanityMatch = trimmed.match(/steamcommunity\.com\/id\/([^/?#]+)/i);
+    const vanity = vanityMatch ? vanityMatch[1] : trimmed.replace(/^@/, '');
+    if (!vanity) continue;
+    try {
+      const resp = await fetch(
+        `https://api.steampowered.com/ISteamUser/ResolveVanityURL/v0001/?key=${encodeURIComponent(STEAM_API_KEY)}&vanityurl=${encodeURIComponent(vanity)}`
+      );
+      if (resp.ok) {
+        const json = (await resp.json()) as { response?: { success?: number; steamid?: string } };
+        if (json.response?.success === 1 && json.response.steamid) {
+          resolvedFounderIds.add(json.response.steamid);
+        }
+      }
+    } catch {
+      // ignore vanity lookup errors
+    }
+  }
+  return resolvedFounderIds;
+}
 
 interface SessionPayload {
   steam_id: string;
@@ -74,7 +153,10 @@ function getBaseUrl(req: Request): string {
   const forwardedHost = (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim();
   const rawHost = forwardedHost || req.headers.host || '';
   if (rawHost && !rawHost.startsWith('127.0.0.1')) {
-    const proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+    let proto = (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+    if (rawHost.endsWith('.run.app')) {
+      proto = 'https';
+    }
     return `${proto}://${rawHost}`.replace(/\/$/, '');
   }
   const envUrl = process.env.APP_URL;
@@ -132,7 +214,8 @@ function setSessionCookie(res: Response, payload: SessionPayload) {
 }
 
 async function resolveDriverAndRole(steamId: string, fallbackName?: string, fallbackAvatar?: string | null) {
-  const isEnvFounder = Boolean(FOUNDER_STEAM_ID && steamId === FOUNDER_STEAM_ID);
+  const founderSet = await ensureFounderIdsResolved();
+  const isEnvFounder = founderSet.has(steamId);
   const sb = getSupabaseAdmin();
   if (!sb) {
     return {
@@ -179,9 +262,23 @@ async function fetchSteamProfile(steamId: string): Promise<{ name?: string; avat
   }
 }
 
-function requireAuth(req: Request, res: Response, next: NextFunction) {
+function extractSessionFromRequest(req: Request): SessionPayload | null {
+  const authHeader = req.headers.authorization || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const bearerSession = verifySessionToken(authHeader.slice(7).trim());
+    if (bearerSession) return bearerSession;
+  }
+  const queryToken = typeof req.query?.token === 'string' ? req.query.token : undefined;
+  if (queryToken) {
+    const querySession = verifySessionToken(queryToken);
+    if (querySession) return querySession;
+  }
   const cookies = parseCookies(req);
-  const session = verifySessionToken(cookies[COOKIE_NAME]);
+  return verifySessionToken(cookies[COOKIE_NAME]);
+}
+
+function requireAuth(req: Request, res: Response, next: NextFunction) {
+  const session = extractSessionFromRequest(req);
   if (!session) {
     res.status(401).json({ error: 'Authentification Steam ID requise.' });
     return;
@@ -236,13 +333,17 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/config-status', (_req, res) => {
+  app.get('/api/config-status', async (_req, res) => {
+    const founderSet = await ensureFounderIdsResolved();
     res.json({
       supabaseUrl: SUPABASE_URL,
       supabaseConfigured: Boolean(SUPABASE_URL && (SUPABASE_SERVICE_KEY || SUPABASE_ANON_KEY)),
       oldSupabaseConfigured: Boolean(OLD_SUPABASE_URL && OLD_SUPABASE_SERVICE_KEY),
+      newKeyRole: detectSupabaseKeyRole(SUPABASE_SERVICE_KEY),
+      oldKeyRole: detectSupabaseKeyRole(OLD_SUPABASE_SERVICE_KEY),
       steamAuthMode: STEAM_API_KEY ? 'openid_live' : 'openid_no_key',
-      founderSteamIdConfigured: Boolean(FOUNDER_STEAM_ID),
+      founderSteamIdConfigured: Boolean(RAW_FOUNDER_STEAM_ID),
+      founderSteamIdResolved: founderSet.size > 0,
     });
   });
 
@@ -325,14 +426,13 @@ async function startServer() {
 
       const signedToken = signSession(sessionPayload);
       setSessionCookie(res, sessionPayload);
-      const targetOrigin = getBaseUrl(req);
 
       res.send(`
         <html>
           <body style="background:#07070A;color:#F8FAFC;font-family:sans-serif;padding:24px;">
             <script>
               if (window.opener) {
-                window.opener.postMessage({ type: 'STEAM_AUTH_SUCCESS', token: ${JSON.stringify(signedToken)} }, ${JSON.stringify(targetOrigin)});
+                window.opener.postMessage({ type: 'STEAM_AUTH_SUCCESS', token: ${JSON.stringify(signedToken)} }, '*');
                 window.close();
               } else {
                 window.location.href = '/?steam_token=' + encodeURIComponent(${JSON.stringify(signedToken)});
@@ -366,8 +466,10 @@ async function startServer() {
       auth_method: verified.auth_method,
       exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
     };
+    const nextToken = signSession(refreshedPayload);
     setSessionCookie(res, refreshedPayload);
     res.json({
+      token: nextToken,
       session: {
         ...refreshedPayload,
         driver: resolved.driver,
@@ -402,8 +504,10 @@ async function startServer() {
       exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
     };
 
+    const nextToken = signSession(sessionPayload);
     setSessionCookie(res, sessionPayload);
     res.json({
+      token: nextToken,
       session: {
         ...sessionPayload,
         driver: resolved.driver,
@@ -412,19 +516,27 @@ async function startServer() {
   });
 
   app.get('/api/auth/me', async (req, res) => {
-    const cookies = parseCookies(req);
-    const session = verifySessionToken(cookies[COOKIE_NAME]);
+    const session = extractSessionFromRequest(req);
     if (!session) {
       res.json({ session: null });
       return;
     }
     const resolved = await resolveDriverAndRole(session.steam_id, session.steam_name, session.avatar_url);
+    const refreshedPayload: SessionPayload = {
+      steam_id: session.steam_id,
+      steam_name: resolved.steam_name,
+      avatar_url: resolved.avatar_url,
+      role: session.role === 'founder' ? 'founder' : resolved.role,
+      auth_method: session.auth_method,
+      exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
+    };
     res.json({
+      token: signSession(refreshedPayload),
       session: {
         steam_id: session.steam_id,
         steam_name: resolved.steam_name,
         avatar_url: resolved.avatar_url,
-        role: session.role === 'founder' ? 'founder' : resolved.role,
+        role: refreshedPayload.role,
         auth_method: session.auth_method,
         driver: resolved.driver,
       },
@@ -841,6 +953,381 @@ async function startServer() {
       return;
     }
     res.json({ media: data });
+  });
+
+  // Founder: Inspect old Supabase database (twjpjzalyvbsdpbzhqln) tables & columns
+  app.get('/api/founder/legacy/inspect', requireAuth, async (req, res) => {
+    const session = (req as Request & { session?: SessionPayload }).session!;
+    if (session.role !== 'founder') {
+      res.status(403).json({ error: 'Accès réservé au fondateur.' });
+      return;
+    }
+    if (!OLD_SUPABASE_URL || !OLD_SUPABASE_SERVICE_KEY) {
+      res.status(503).json({ error: 'Clé OLD_SUPABASE_SERVICE_ROLE_KEY non configurée sur le serveur.' });
+      return;
+    }
+
+    try {
+      const inspectHeaders: Record<string, string> = {
+        apikey: OLD_SUPABASE_SERVICE_KEY,
+      };
+      if (OLD_SUPABASE_SERVICE_KEY.split('.').length === 3) {
+        inspectHeaders.Authorization = `Bearer ${OLD_SUPABASE_SERVICE_KEY}`;
+      }
+      const openApiResp = await fetch(`${OLD_SUPABASE_URL}/rest/v1/`, {
+        headers: inspectHeaders,
+      });
+      const oldDb = createClient(OLD_SUPABASE_URL, OLD_SUPABASE_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+
+      let tableNames: string[] = [];
+      if (openApiResp.ok) {
+        const spec = (await openApiResp.json()) as { paths?: Record<string, unknown> };
+        tableNames = Object.keys(spec.paths || {})
+          .filter((p) => p !== '/' && !p.startsWith('/rpc/'))
+          .map((p) => p.replace(/^\//, ''));
+      } else {
+        tableNames = ['cars', 'voitures', 'vehicles', 'drivers', 'pilotes', 'profiles', 'races', 'race_results', 'results'];
+      }
+
+      const tables: Array<{ name: string; count: number; columns: string[] }> = [];
+      for (const name of tableNames) {
+        const { data, count, error } = await oldDb
+          .from(name)
+          .select('*', { count: 'exact' })
+          .limit(1);
+        if (!error) {
+          tables.push({
+            name,
+            count: count ?? (data ? data.length : 0),
+            columns: data && data[0] ? Object.keys(data[0]) : [],
+          });
+        }
+      }
+
+      const [accCarsRes, rolesRes, teamsRes] = await Promise.all([
+        oldDb.from('atx_acc_cars').select('*'),
+        oldDb.from('driver_roles').select('role'),
+        oldDb.from('drivers').select('team_name, is_profile_public'),
+      ]);
+
+      const roleCounts: Record<string, number> = {};
+      for (const r of (rolesRes.data || []) as Array<{ role?: string }>) {
+        const key = r.role || 'unknown';
+        roleCounts[key] = (roleCounts[key] || 0) + 1;
+      }
+
+      const teamCounts: Record<string, number> = {};
+      for (const d of (teamsRes.data || []) as Array<{ team_name?: string | null }>) {
+        const key = (d.team_name || '').trim() || '(sans équipe)';
+        teamCounts[key] = (teamCounts[key] || 0) + 1;
+      }
+
+      res.json({
+        oldUrl: OLD_SUPABASE_URL,
+        tables,
+        accCars: accCarsRes.data || [],
+        roleCounts,
+        teamCounts,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erreur lors de l’inspection de l’ancienne base.',
+      });
+    }
+  });
+
+  // Founder: Migrate ACC cars and driver profiles from old Supabase to new Supabase
+  app.post('/api/founder/legacy/migrate', requireAuth, async (req, res) => {
+    const session = (req as Request & { session?: SessionPayload }).session!;
+    if (session.role !== 'founder') {
+      res.status(403).json({ error: 'Accès réservé au fondateur.' });
+      return;
+    }
+    if (!OLD_SUPABASE_URL || !OLD_SUPABASE_SERVICE_KEY) {
+      res.status(503).json({ error: 'Clé OLD_SUPABASE_SERVICE_ROLE_KEY non configurée sur le serveur.' });
+      return;
+    }
+    if (!hasWriteSupabase()) {
+      res.status(503).json({ error: 'Clé SUPABASE_SERVICE_ROLE_KEY non configurée sur le serveur.' });
+      return;
+    }
+
+    try {
+      const oldDb = createClient(OLD_SUPABASE_URL, OLD_SUPABASE_SERVICE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      const newDb = getSupabaseAdmin()!;
+
+      // Verify new tables exist first
+      const { error: schemaCheckErr } = await newDb.from('cars').select('id').limit(1);
+      if (schemaCheckErr) {
+        res.status(400).json({
+          error: formatSupabaseError(schemaCheckErr.message) || schemaCheckErr.message,
+        });
+        return;
+      }
+
+      const findLegacyTable = async (candidates: string[]) => {
+        for (const name of candidates) {
+          const { data, error } = await oldDb.from(name).select('*');
+          if (!error && data) {
+            return { tableName: name, rows: data as Array<Record<string, unknown>> };
+          }
+        }
+        return null;
+      };
+
+      const carSource = await findLegacyTable([
+        'atx_acc_cars',
+        'cars',
+        'voitures',
+        'vehicles',
+        'acc_cars',
+        'car_models',
+      ]);
+      const driverSource = await findLegacyTable([
+        'drivers',
+        'pilotes',
+        'profiles',
+        'users',
+        'members',
+      ]);
+
+      const extractManufacturer = (carName: string): string => {
+        if (/^mercedes/i.test(carName)) return 'Mercedes-AMG';
+        if (/^aston martin/i.test(carName)) return 'Aston Martin';
+        const firstWord = carName.split(/\s+/)[0] || '';
+        return firstWord;
+      };
+
+      const carIdMap = new Map<string, string>();
+      const carNameMap = new Map<string, string>();
+      let carsImported = 0;
+      let driversImported = 0;
+      const warnings: string[] = [];
+
+      if (carSource) {
+        const carPayloads: Array<{
+          legacy_id: string;
+          name: string;
+          manufacturer: string;
+          category: string;
+          livery_name: string | null;
+          image_url: string | null;
+        }> = [];
+
+        for (const row of carSource.rows) {
+          const rawName = String(
+            row.name ?? row.model ?? row.car_name ?? row.nom ?? row.title ?? ''
+          ).trim();
+          const legacyId = String(row.car_model_id ?? row.id ?? row.car_id ?? rawName).trim();
+          if (!legacyId || !rawName) continue;
+
+          carPayloads.push({
+            legacy_id: legacyId,
+            name: rawName,
+            manufacturer:
+              String(row.manufacturer ?? row.brand ?? row.marque ?? '').trim() ||
+              extractManufacturer(rawName),
+            category: String(row.category ?? row.class ?? row.categorie ?? 'GT3').trim(),
+            livery_name:
+              row.livery_name ?? row.livery ?? row.livree
+                ? String(row.livery_name ?? row.livery ?? row.livree)
+                : null,
+            image_url:
+              row.image_url ?? row.image ?? row.photo_url
+                ? String(row.image_url ?? row.image ?? row.photo_url)
+                : null,
+          });
+        }
+
+        if (carPayloads.length > 0) {
+          const { data: upsertedCars, error: carUpsertErr } = await newDb
+            .from('cars')
+            .upsert(carPayloads, { onConflict: 'legacy_id' })
+            .select('id, legacy_id, name');
+
+          if (carUpsertErr) {
+            warnings.push(`Voitures: ${carUpsertErr.message}`);
+          } else {
+            for (const c of upsertedCars || []) {
+              carsImported += 1;
+              if (c.legacy_id) carIdMap.set(String(c.legacy_id), c.id);
+              if (c.name) carNameMap.set(c.name.toLowerCase(), c.id);
+            }
+          }
+        }
+      } else {
+        warnings.push('Aucune table de voitures trouvée dans l’ancienne base.');
+      }
+
+      const founderSet = await ensureFounderIdsResolved();
+      if (driverSource) {
+        const [identitiesRes, prefsRes, rolesRes] = await Promise.all([
+          oldDb.from('driver_identities').select('*'),
+          oldDb.from('driver_profile_preferences').select('*'),
+          oldDb.from('driver_roles').select('*'),
+        ]);
+
+        const identityByDriverId = new Map<string, Record<string, unknown>>();
+        for (const idRow of (identitiesRes.data || []) as Array<Record<string, unknown>>) {
+          if (idRow.driver_id) identityByDriverId.set(String(idRow.driver_id), idRow);
+        }
+
+        const prefByDriverId = new Map<string, Record<string, unknown>>();
+        for (const prefRow of (prefsRes.data || []) as Array<Record<string, unknown>>) {
+          if (prefRow.driver_id) prefByDriverId.set(String(prefRow.driver_id), prefRow);
+        }
+
+        const roleByDriverId = new Map<string, string>();
+        for (const rRow of (rolesRes.data || []) as Array<Record<string, unknown>>) {
+          if (rRow.driver_id && rRow.role) {
+            roleByDriverId.set(String(rRow.driver_id), String(rRow.role));
+          }
+        }
+
+        const driverPayloadsBySteamId = new Map<string, Record<string, unknown>>();
+        let skippedNoSteam = 0;
+
+        for (const row of driverSource.rows) {
+          const driverUuid = row.id ? String(row.id) : '';
+          const identity = driverUuid ? identityByDriverId.get(driverUuid) : undefined;
+          const pref = driverUuid ? prefByDriverId.get(driverUuid) : undefined;
+          const legacyRole = driverUuid ? roleByDriverId.get(driverUuid) : undefined;
+
+          const steamId = String(
+            row.steam_id ??
+              row.steamid ??
+              row.steamId ??
+              row.steam_id_64 ??
+              identity?.steam_id64 ??
+              ''
+          ).trim();
+
+          if (!steamId || !/^7656119\d{10}$/.test(steamId)) {
+            skippedNoSteam += 1;
+            continue;
+          }
+
+          const rawFavCar =
+            row.favorite_car_id ??
+            row.car_id ??
+            row.voiture_id ??
+            row.favorite_car ??
+            pref?.preferred_gt3;
+          let mappedCarId: string | null = null;
+          if (rawFavCar !== null && rawFavCar !== undefined) {
+            const key = String(rawFavCar).trim();
+            mappedCarId =
+              carIdMap.get(key) ??
+              carNameMap.get(key.toLowerCase()) ??
+              Array.from(carNameMap.entries()).find(([name]) =>
+                name.includes(key.toLowerCase()) || key.toLowerCase().includes(name)
+              )?.[1] ??
+              null;
+          }
+
+          const isFounderRow =
+            row.role === 'founder' ||
+            row.is_founder === true ||
+            row.is_admin === true ||
+            legacyRole === 'admin' ||
+            legacyRole === 'founder' ||
+            founderSet.has(steamId);
+
+          const rawCarNumber = row.car_number ?? row.number ?? row.numero ?? row.race_number;
+          const parsedCarNumber =
+            rawCarNumber !== null &&
+            rawCarNumber !== undefined &&
+            rawCarNumber !== '' &&
+            !Number.isNaN(Number(rawCarNumber))
+              ? Number(rawCarNumber)
+              : null;
+
+          const accFullName =
+            pref?.acc_first_name || pref?.acc_last_name
+              ? `${String(pref?.acc_first_name || '').trim()} ${String(pref?.acc_last_name || '').trim()}`.trim()
+              : null;
+
+          const steamName = String(
+            row.custom_display_name ??
+              row.steam_name ??
+              row.display_name ??
+              pref?.nickname ??
+              identity?.steam_persona_name ??
+              row.nickname ??
+              row.pseudo ??
+              row.username ??
+              `Pilote ${steamId.slice(-4)}`
+          ).trim();
+
+          const avatarUrl =
+            row.custom_avatar_url ??
+            row.avatar_url ??
+            identity?.steam_avatar_url ??
+            row.avatar ??
+            row.photo_url;
+
+          const bioText = row.bio_fr ?? row.bio_en ?? row.bio ?? row.description;
+
+          driverPayloadsBySteamId.set(steamId, {
+            legacy_id: driverUuid || steamId,
+            steam_id: steamId,
+            steam_name: steamName || `Pilote ${steamId.slice(-4)}`,
+            full_name:
+              row.full_name ?? row.name ?? row.nom ?? accFullName
+                ? String(row.full_name ?? row.name ?? row.nom ?? accFullName)
+                : null,
+            avatar_url: avatarUrl ? String(avatarUrl) : null,
+            role: isFounderRow ? 'founder' : 'driver',
+            car_number: parsedCarNumber,
+            favorite_car_id: mappedCarId,
+            country:
+              row.country_code ?? row.country ?? row.pays
+                ? String(row.country_code ?? row.country ?? row.pays)
+                : null,
+            sim_rig: row.sim_rig ?? row.rig ? String(row.sim_rig ?? row.rig) : null,
+            bio: bioText ? String(bioText) : null,
+            is_active: row.is_active === undefined ? true : Boolean(row.is_active),
+          });
+        }
+
+        const driverPayloads = Array.from(driverPayloadsBySteamId.values());
+        const chunkSize = 50;
+        for (let i = 0; i < driverPayloads.length; i += chunkSize) {
+          const chunk = driverPayloads.slice(i, i + chunkSize);
+          const { error } = await newDb
+            .from('drivers')
+            .upsert(chunk, { onConflict: 'steam_id' });
+          if (error) {
+            warnings.push(`Lot pilotes ${i + 1}: ${error.message}`);
+          } else {
+            driversImported += chunk.length;
+          }
+        }
+
+        if (skippedNoSteam > 0) {
+          warnings.push(`${skippedNoSteam} profil(s) sans SteamID64 ignoré(s)`);
+        }
+      } else {
+        warnings.push('Aucune table de pilotes trouvée dans l’ancienne base.');
+      }
+
+      res.json({
+        ok: true,
+        carTable: carSource?.tableName ?? null,
+        driverTable: driverSource?.tableName ?? null,
+        carsImported,
+        driversImported,
+        warnings,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Erreur lors de la migration Supabase.',
+      });
+    }
   });
 
   // Vite or static serving

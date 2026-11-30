@@ -16,6 +16,27 @@ const VITE_SUPABASE_URL = normalizeUrl(
 const VITE_SUPABASE_ANON_KEY = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
 const STATIC_SESSION_KEY = 'rt21_static_session';
+const API_TOKEN_KEY = 'rt21_api_token';
+
+export function getAuthToken(): string | null {
+  try {
+    return window.localStorage.getItem(API_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function saveAuthToken(token: string | null) {
+  try {
+    if (!token) {
+      window.localStorage.removeItem(API_TOKEN_KEY);
+    } else {
+      window.localStorage.setItem(API_TOKEN_KEY, token);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function getClientSupabase() {
   if (!VITE_SUPABASE_URL || !VITE_SUPABASE_ANON_KEY) return null;
@@ -27,7 +48,14 @@ export async function safeFetchJson<T>(
   init?: RequestInit
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
   try {
-    const resp = await fetch(url, init);
+    const headers = new Headers(init?.headers);
+    if (url.startsWith('/api/')) {
+      const token = getAuthToken();
+      if (token && !headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    }
+    const resp = await fetch(url, { ...init, headers });
     const contentType = resp.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
       return { ok: false, status: resp.status, data: null };
@@ -61,6 +89,8 @@ export function saveStoredStaticSession(session: AuthSession | null) {
   }
 }
 
+const FOUNDER_STEAM_IDS = new Set(['76561198882149357']);
+
 export async function resolveStaticSteamSession(
   steamId: string,
   authMethod: 'steam_openid' | 'steam_id_entry',
@@ -77,11 +107,12 @@ export async function resolveStaticSteamSession(
     driverData = data;
   }
 
+  const isFounder = driverData?.role === 'founder' || FOUNDER_STEAM_IDS.has(steamId);
   const session: AuthSession = {
     steam_id: steamId,
     steam_name: driverData?.steam_name || `Pilote ${steamId.slice(-4)}`,
     avatar_url: driverData?.avatar_url || null,
-    role: driverData?.role === 'founder' ? 'founder' : !sb ? previewRole : 'driver',
+    role: isFounder ? 'founder' : !sb ? previewRole : 'driver',
     auth_method: authMethod,
     driver: driverData,
   };
